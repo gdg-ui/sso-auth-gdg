@@ -1,10 +1,11 @@
 import json
 import os
 import xml.etree.ElementTree as ET
+import urllib.error
 import urllib.request
 from urllib.parse import urlencode
 from fastapi import FastAPI, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 import jwt
 from dotenv import load_dotenv
 
@@ -12,6 +13,14 @@ from dotenv import load_dotenv
 load_dotenv()
 
 app = FastAPI()
+
+# Marks that the login flow was already restarted once, so a validation that
+# keeps failing ends in an error instead of looping between here and SSO UI
+RETRY_COOKIE = "cas_retry"
+CAS_TIMEOUT_SECONDS = 10
+
+def error_response(status_code: int, message: str):
+    return JSONResponse(status_code=status_code, content={"error": message})
 
 # Load the secret key from environment variable
 SECRET_KEY = os.getenv("SECRET_KEY", "lmaopisan") 
@@ -74,19 +83,20 @@ async def index(request: Request):
     return RedirectResponse(url=f"/member{query}")
 
 @app.get("/member")
-async def root(request: Request, service="", ticket=""):
+def root(request: Request, service="", ticket=""):
 
-    current_url = request.url
-    
+    # SSO UI requires the same service URL at login and at validation
+    service_url = str(request.url.replace(query=""))
+
     if not service and not ticket:
-        return RedirectResponse(url=f"https://sso.ui.ac.id/cas2/login?service={current_url}")
-    
-    current_url = str(current_url).split("?")[0]
-    fetch_url = f"https://sso.ui.ac.id/cas2/serviceValidate?service={current_url}&ticket={ticket}"
+        return RedirectResponse(url=f"https://sso.ui.ac.id/cas2/login?{urlencode({'service': service_url})}")
+
+    validate_query = urlencode({"service": service_url, "ticket": ticket})
+    fetch_url = f"https://sso.ui.ac.id/cas2/serviceValidate?{validate_query}"
     
     try:
         print("Fetching URL:", fetch_url)  # Debugging line to check the fetch URL
-        with urllib.request.urlopen(fetch_url) as response:
+        with urllib.request.urlopen(fetch_url, timeout=CAS_TIMEOUT_SECONDS) as response:
             raw_data = response.read().decode("utf-8")
 
         print("Raw XML Data:", raw_data)  # Debugging line to check the raw XML data
@@ -98,15 +108,23 @@ async def root(request: Request, service="", ticket=""):
         failure = root.find(".//cas:authenticationFailure", namespace)
         if failure is not None:
             details = (failure.text or "").strip() or failure.get("code")
-            print("CAS authentication failed, restarting login flow:", details)  # Debugging line
-            return RedirectResponse(url="/")
+            print("CAS authentication failed:", details)  # Debugging line
+            if request.cookies.get(RETRY_COOKIE):
+                response = error_response(401, "SSO UI login failed. Please try again.")
+                response.delete_cookie(RETRY_COOKIE)
+            else:
+                response = RedirectResponse(url="/")
+                response.set_cookie(RETRY_COOKIE, "1", max_age=60, httponly=True, samesite="lax")
+            return response
 
-        user = root.find(".//cas:user", namespace).text
-        ldap_cn = root.find(".//cas:ldap_cn", namespace).text
-        kd_org = root.find(".//cas:kd_org", namespace).text
-        role = root.find(".//cas:peran_user", namespace).text
-        name = root.find(".//cas:nama", namespace).text
-        npm = root.find(".//cas:npm", namespace).text
+        fields = ("user", "ldap_cn", "kd_org", "peran_user", "nama", "npm")
+        values = {field: root.findtext(f".//cas:{field}", namespaces=namespace) for field in fields}
+        missing = [field for field, value in values.items() if not value]
+        if missing:
+            print("CAS response is missing attributes:", missing)
+            return error_response(403, "Your SSO account is missing student data. Please sign in with a student account.")
+
+        user, ldap_cn, kd_org, role, name, npm = values.values()
         
         # Create a payload for JWT
         payload = {
@@ -122,7 +140,10 @@ async def root(request: Request, service="", ticket=""):
         
         
         # Get Json Data based on organizational code
-        user_faculty_data = [faculty for faculty in faculty_data if faculty["id"] == kd_org][0]
+        user_faculty_data = next((faculty for faculty in faculty_data if faculty["id"] == kd_org), None)
+        if user_faculty_data is None:
+            print("Unknown organizational code:", kd_org)
+            return error_response(422, "Your study program is not recognized yet. Please contact the organizers.")
         
         # Encrypt the data with JWT (kept for /validate; the current form
         # has no field to carry it, so it isn't part of the prefill link)
@@ -152,14 +173,19 @@ async def root(request: Request, service="", ticket=""):
             batch=batch,
         )
 
-        return RedirectResponse(url=form_link)
+        response = RedirectResponse(url=form_link)
+        response.delete_cookie(RETRY_COOKIE)
+        return response
         
     except ET.ParseError as e:
         print(f"XML Parsing Error: {e}")
-        return {"error": "Failed to parse the XML response", "details": str(e)}
+        return error_response(502, "Invalid response from SSO UI. Please try again.")
+    except (urllib.error.URLError, TimeoutError) as e:
+        print(f"SSO UI request failed: {e}")
+        return error_response(502, "Could not reach SSO UI. Please try again.")
     except Exception as e:
         print(f"Unexpected Error: {e}")
-        return {"error": "An unexpected error occurred", "details": str(e)}
+        return error_response(500, "An unexpected error occurred")
 
 @app.get("/validate")
 async def validate(request: Request, token=""):
